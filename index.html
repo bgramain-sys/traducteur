@@ -3,16 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Traducteur vocal FR · EN · ES</title>
+<title>Traducteur vocal</title>
 <style>
 :root {
   --bg:#f4f5f2; --card:#fff; --ink:#1b2321; --soft:#5c6764; --line:#d8ddd9;
-  --fr:#2456b8; --en:#b3261e; --es:#8a5a00;
+  --fr:#2456b8; --en:#b3261e; --es:#8a5a00; --de:#6b3fa0; --nl:#0b6e5f;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg:#141a19; --card:#1e2624; --ink:#eef2f0; --soft:#a3afab; --line:#35403d;
-          --fr:#8fb4ff; --en:#ff9d94; --es:#f0bd5c; }
+          --fr:#8fb4ff; --en:#ff9d94; --es:#f0bd5c; --de:#cba6f7; --nl:#6fd6c3; }
 }
 * { box-sizing:border-box; }
 body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--ink);
@@ -38,14 +38,15 @@ main { flex:1; overflow-y:auto; padding:16px; }
 footer { border-top:1px solid var(--line); padding-bottom:max(14px, env(safe-area-inset-bottom)); }
 #status { min-height:1.5em; margin-bottom:10px; text-align:center; color:var(--soft); }
 #status.error { color:var(--en); }
-#mics { display:flex; gap:10px; }
-.mic { flex:1; min-height:72px; border-radius:14px; border:2px solid var(--c); background:var(--card); color:var(--c);
+#mics { display:flex; flex-wrap:wrap; gap:10px; }
+.mic { flex:1 1 30%; min-height:72px; border-radius:14px; border:2px solid var(--c); background:var(--card); color:var(--c);
   font:inherit; font-size:1.1rem; font-weight:700; cursor:pointer; }
 .mic small { display:block; font-weight:400; font-size:.85rem; }
 .mic[aria-pressed=true] { background:var(--c); color:var(--bg); }
 .mic:disabled { opacity:.4; cursor:not-allowed; }
 :focus-visible { outline:3px solid var(--fr); outline-offset:2px; }
 [data-l=fr]{--c:var(--fr)} [data-l=en]{--c:var(--en)} [data-l=es]{--c:var(--es)}
+[data-l=de]{--c:var(--de)} [data-l=nl]{--c:var(--nl)}
 [hidden] { display:none !important; }
 </style>
 </head>
@@ -54,14 +55,16 @@ footer { border-top:1px solid var(--line); padding-bottom:max(14px, env(safe-are
   <div class="options">
     <label><input type="checkbox" class="lang" value="fr" checked> Français</label>
     <label><input type="checkbox" class="lang" value="en" checked> English</label>
-    <label><input type="checkbox" class="lang" value="es" checked> Español</label>
+    <label><input type="checkbox" class="lang" value="es"> Español</label>
+    <label><input type="checkbox" class="lang" value="de"> Deutsch</label>
+    <label><input type="checkbox" class="lang" value="nl"> Nederlands</label>
     <span class="sep"></span>
     <label><input type="checkbox" id="voice" checked> Lire à voix haute</label>
     <label title="Continue d'écouter pendant que la traduction est lue"><input type="checkbox" id="headset"> J'ai un casque</label>
   </div>
 </header>
 <main id="log">
-  <p class="empty" id="empty">Touchez la langue que vous allez parler, puis parlez. La traduction est lue dès que vous marquez une pause.</p>
+  <p class="empty" id="empty">Cochez en haut les langues de la conversation, touchez celle que vous allez parler, puis parlez. La traduction est lue dès que vous marquez une pause.</p>
 </main>
 <footer>
   <div id="status" role="status"></div>
@@ -69,14 +72,16 @@ footer { border-top:1px solid var(--line); padding-bottom:max(14px, env(safe-are
     <button class="mic" data-l="fr" aria-pressed="false">Français<small>Parler</small></button>
     <button class="mic" data-l="en" aria-pressed="false">English<small>Speak</small></button>
     <button class="mic" data-l="es" aria-pressed="false">Español<small>Hablar</small></button>
+    <button class="mic" data-l="de" aria-pressed="false">Deutsch<small>Sprechen</small></button>
+    <button class="mic" data-l="nl" aria-pressed="false">Nederlands<small>Spreken</small></button>
   </div>
 </footer>
 
 <script>
-const LOCALE = { fr:'fr-FR', en:'en-US', es:'es-ES' };
-const NAME = { fr:'français', en:'anglais', es:'espagnol' };
-const IDLE = { fr:'Parler', en:'Speak', es:'Hablar' };
-const STOP = { fr:'Arrêter', en:'Stop', es:'Parar' };
+const LOCALE = { fr:'fr-FR', en:'en-US', es:'es-ES', de:'de-DE', nl:'nl-NL' };
+const NAME = { fr:'français', en:'anglais', es:'espagnol', de:'allemand', nl:'néerlandais' };
+const IDLE = { fr:'Parler', en:'Speak', es:'Hablar', de:'Sprechen', nl:'Spreken' };
+const STOP = { fr:'Arrêter', en:'Stop', es:'Parar', de:'Stopp', nl:'Stoppen' };
 const PAUSE_MS = 900;      // silence qui déclenche la traduction
 const MAX_PHRASE_MS = 12000; // coupe les longues tirades sans pause
 
@@ -311,12 +316,19 @@ document.querySelectorAll('.mic').forEach(b => b.onclick = () => {
 
 document.querySelectorAll('.lang').forEach(c => c.onchange = () => {
   if (activeLangs().length < 2) { c.checked = true; setStatus('Gardez au moins deux langues.'); return; }
+  try { localStorage.setItem('langues', activeLangs().join()); } catch { /* navigation privée */ }
   if (want && !activeLangs().includes(want)) { want = null; if (rec) rec.stop(); }
   if (want) activeLangs().filter(t => t !== want).forEach(t => prepare(want, t));
   refresh();
 });
 $('#voice').onchange = e => { if (!e.target.checked && window.speechSynthesis) speechSynthesis.cancel(); };
 $('#headset').onchange = () => { if (busy && rec && !$('#headset').checked) rec.stop(); pump(); };
+
+// Reprend les langues choisies la dernière fois.
+try {
+  const saved = (localStorage.getItem('langues') || '').split(',').filter(l => LOCALE[l]);
+  if (saved.length >= 2) document.querySelectorAll('.lang').forEach(c => { c.checked = saved.includes(c.value); });
+} catch { /* stockage indisponible : on garde français et anglais */ }
 
 if (window.speechSynthesis) speechSynthesis.getVoices();
 refresh();
