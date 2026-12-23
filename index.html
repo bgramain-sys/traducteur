@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Traducteur vocal FR · EN · ES</title>
+<style>
+:root {
+  --bg:#f4f5f2; --card:#fff; --ink:#1b2321; --soft:#5c6764; --line:#d8ddd9;
+  --fr:#2456b8; --en:#b3261e; --es:#8a5a00;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#141a19; --card:#1e2624; --ink:#eef2f0; --soft:#a3afab; --line:#35403d;
+          --fr:#8fb4ff; --en:#ff9d94; --es:#f0bd5c; }
+}
+* { box-sizing:border-box; }
+body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--ink);
+  font:16px/1.45 system-ui, sans-serif; }
+header, footer { padding:12px 16px; }
+header > *, footer > *, main > * { max-width:720px; margin-inline:auto; }
+.options { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; }
+.options label { display:flex; gap:6px; align-items:center; min-height:32px; cursor:pointer; }
+.sep { width:1px; height:20px; background:var(--line); }
+header { border-bottom:1px solid var(--line); }
+main { flex:1; overflow-y:auto; padding:16px; }
+.empty { color:var(--soft); margin-top:12vh; text-align:center; max-width:42ch; }
+.turn { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:12px; }
+.source { color:var(--soft); margin:0; overflow-wrap:anywhere; }
+.out { display:flex; gap:10px; align-items:flex-start; margin-top:8px; }
+.out p { flex:1; margin:0; font-size:1.45rem; line-height:1.3; font-weight:600; overflow-wrap:anywhere; }
+.out.wait p { opacity:.45; }
+.out.fail p { font-size:1rem; font-weight:400; }
+.tag { font-size:.8rem; font-weight:700; color:var(--c); }
+.out .tag { padding-top:.5rem; min-width:1.6rem; }
+.via { display:block; font-size:.8rem; font-weight:400; color:var(--soft); }
+.replay { border:1px solid var(--line); background:none; color:inherit; border-radius:8px; min-width:44px; min-height:44px; cursor:pointer; font-size:1.1rem; }
+footer { border-top:1px solid var(--line); padding-bottom:max(14px, env(safe-area-inset-bottom)); }
+#status { min-height:1.5em; margin-bottom:10px; text-align:center; color:var(--soft); }
+#status.error { color:var(--en); }
+#mics { display:flex; gap:10px; }
+.mic { flex:1; min-height:72px; border-radius:14px; border:2px solid var(--c); background:var(--card); color:var(--c);
+  font:inherit; font-size:1.1rem; font-weight:700; cursor:pointer; }
+.mic small { display:block; font-weight:400; font-size:.85rem; }
+.mic[aria-pressed=true] { background:var(--c); color:var(--bg); }
+.mic:disabled { opacity:.4; cursor:not-allowed; }
+:focus-visible { outline:3px solid var(--fr); outline-offset:2px; }
+[data-l=fr]{--c:var(--fr)} [data-l=en]{--c:var(--en)} [data-l=es]{--c:var(--es)}
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="options">
+    <label><input type="checkbox" class="lang" value="fr" checked> Français</label>
+    <label><input type="checkbox" class="lang" value="en" checked> English</label>
+    <label><input type="checkbox" class="lang" value="es" checked> Español</label>
+    <span class="sep"></span>
+    <label><input type="checkbox" id="voice" checked> Lire à voix haute</label>
+    <label title="Continue d'écouter pendant que la traduction est lue"><input type="checkbox" id="headset"> J'ai un casque</label>
+  </div>
+</header>
+<main id="log">
+  <p class="empty" id="empty">Touchez la langue que vous allez parler, puis parlez. La traduction est lue dès que vous marquez une pause.</p>
+</main>
+<footer>
+  <div id="status" role="status"></div>
+  <div id="mics">
+    <button class="mic" data-l="fr" aria-pressed="false">Français<small>Parler</small></button>
+    <button class="mic" data-l="en" aria-pressed="false">English<small>Speak</small></button>
+    <button class="mic" data-l="es" aria-pressed="false">Español<small>Hablar</small></button>
+  </div>
+</footer>
+
+<script>
+const LOCALE = { fr:'fr-FR', en:'en-US', es:'es-ES' };
+const NAME = { fr:'français', en:'anglais', es:'espagnol' };
+const IDLE = { fr:'Parler', en:'Speak', es:'Hablar' };
+const STOP = { fr:'Arrêter', en:'Stop', es:'Parar' };
+const PAUSE_MS = 900;      // silence qui déclenche la traduction
+const MAX_PHRASE_MS = 12000; // coupe les longues tirades sans pause
+
+const $ = s => document.querySelector(s);
+const log = $('#log'), statusEl = $('#status');
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+let want = null;     // langue à écouter (null = arrêté)
+let rec = null;      // reconnaissance en cours
+let busy = 0;        // phrases en cours de traduction ou de lecture
+let quickEnds = 0;   // évite une boucle si le micro se coupe aussitôt
+let speechChain = Promise.resolve();
+let hasError = false;
+
+const activeLangs = () => [...document.querySelectorAll('.lang:checked')].map(c => c.value);
+
+function setStatus(text, error = false) {
+  hasError = error;
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', error);
+}
+
+function refresh() {
+  const langs = activeLangs();
+  document.querySelectorAll('.mic').forEach(b => {
+    const l = b.dataset.l, on = l === want;
+    b.hidden = !langs.includes(l);
+    b.disabled = !Recognition;
+    b.setAttribute('aria-pressed', on);
+    b.querySelector('small').textContent = on ? STOP[l] : IDLE[l];
+  });
+  if (hasError) return;
+  if (busy && !(want && $('#headset').checked)) setStatus('Traduction en cours, attendez la fin…');
+  else if (want) setStatus(`J'écoute en ${NAME[want]}…`);
+  else setStatus('');
+}
+
+function fail(message) { want = null; setStatus(message, true); refresh(); }
+
+/* ---------- Écoute ---------- */
+
+// Unique point de départ du micro : sans casque, on attend la fin de la
+// lecture pour que le micro ne retraduise pas la voix de synthèse.
+function pump() {
+  if (want && !rec && (!busy || $('#headset').checked)) listen(want);
+  refresh();
+}
+
+function listen(lang) {
+  const r = rec = new Recognition();
+  const startedAt = Date.now();
+  let turn = null, text = '', pauseTimer, maxTimer, heard = false;
+  r.lang = LOCALE[lang];
+  r.interimResults = true;
+  r.continuous = false;
+
+  r.onresult = e => {
+    text = [...e.results].map(x => x[0].transcript).join(' ').replace(/\s+/g, ' ').trim();
+    if (!text) return;
+    heard = true;
+    turn = turn || addTurn(lang);
+    turn.source.textContent = text;
+    scrollDown();
+    clearTimeout(pauseTimer);
+    pauseTimer = setTimeout(() => r.stop(), PAUSE_MS);
+    maxTimer = maxTimer || setTimeout(() => r.stop(), MAX_PHRASE_MS);
+  };
+  r.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed')
+      fail("Micro refusé. Autorisez-le dans les réglages du site, puis réessayez.");
+    else if (e.error === 'audio-capture') fail('Aucun micro détecté.');
+    else if (e.error === 'network') fail("Reconnaissance vocale injoignable. Vérifiez la connexion, ou essayez Chrome ou Edge.");
+    else if (e.error === 'language-not-supported') fail(`Le ${NAME[lang]} n'est pas reconnu par ce navigateur.`);
+  };
+  r.onend = () => {
+    clearTimeout(pauseTimer); clearTimeout(maxTimer);
+    rec = null;
+    quickEnds = !heard && Date.now() - startedAt < 500 ? quickEnds + 1 : 0;
+    if (quickEnds >= 5) { quickEnds = 0; fail('Le micro se coupe tout seul. Est-il utilisé par une autre application ?'); }
+    if (text) handle(turn, lang, text);
+    pump();
+  };
+  try { r.start(); } catch (e) { rec = null; fail('Impossible de démarrer le micro : ' + e.message); }
+}
+
+/* ---------- Traduction ---------- */
+
+const translators = {};  // "fr>en" -> Translator, ou promesse en cours
+
+// Traducteur intégré à Chrome (sur l'appareil). Le premier téléchargement
+// exige un clic, d'où l'appel depuis le bouton micro.
+function prepare(from, to) {
+  const key = from + '>' + to;
+  if (!('Translator' in window) || translators[key]) return;
+  const pair = { sourceLanguage: from, targetLanguage: to };
+  translators[key] = Translator.create(pair)
+    .then(t => { translators[key] = t; })
+    .catch(() => { delete translators[key]; });
+}
+
+async function translate(text, from, to) {
+  const local = translators[from + '>' + to];
+  if (local && local.translate) {
+    try { return { text: await local.translate(text), via: "sur l'appareil" }; } catch { /* repli en ligne */ }
+  }
+  return { text: await translateOnline(text, from, to), via: 'MyMemory, en ligne' };
+}
+
+async function translateOnline(text, from, to) {
+  const out = [];
+  for (const part of split(text, 450)) {
+    const url = 'https://api.mymemory.translated.net/get?' + new URLSearchParams({ q: part, langpair: `${from}|${to}` });
+    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    const data = await res.json().catch(() => ({}));
+    const t = data.responseData && data.responseData.translatedText;
+    if (res.status === 429 || +data.responseStatus === 429 || /^MYMEMORY WARNING/i.test(t || ''))
+      throw new Error('quota gratuit du jour atteint');
+    if (!res.ok || +data.responseStatus !== 200 || !t) throw new Error('service de traduction indisponible');
+    out.push(new DOMParser().parseFromString(t, 'text/html').documentElement.textContent);
+  }
+  return out.join(' ');
+}
+
+// L'API refuse plus de 500 octets par requête : on découpe entre les mots.
+function split(text, max) {
+  const size = s => new TextEncoder().encode(s).length, parts = [''];
+  for (const w of text.split(' ')) {
+    const next = (parts.at(-1) + ' ' + w).trim();
+    if (size(next) > max && parts.at(-1)) parts.push(w); else parts[parts.length - 1] = next;
+  }
+  return parts;
+}
+
+async function handle(turn, from, text) {
+  busy++;
+  const targets = activeLangs().filter(l => l !== from);
+  const jobs = targets.map(to => {
+    const line = addLine(turn, to);
+    return translate(text, from, to).then(r => {
+      line.show(r.text, r.via);
+      return { to, text: r.text };
+    }).catch(e => {
+      line.error(e.name === 'TypeError' ? 'pas de connexion' : e.name === 'TimeoutError' ? 'délai dépassé' : e.message);
+      return null;
+    });
+  });
+  // La chaîne garde l'ordre des phrases, même si une traduction arrive avant l'autre.
+  speechChain = speechChain.then(async () => {
+    for (const job of jobs) {
+      const r = await job;
+      if (r && $('#voice').checked) await speak(r.text, r.to);
+    }
+  }).catch(() => {}).finally(() => { busy--; pump(); });
+}
+
+/* ---------- Voix ---------- */
+
+let currentUtterance; // référence gardée : sinon Chrome peut perdre l'événement de fin
+
+function speak(text, lang) {
+  if (!window.speechSynthesis) return Promise.resolve();
+  return new Promise(done => {
+    const u = currentUtterance = new SpeechSynthesisUtterance(text);
+    const voices = speechSynthesis.getVoices().filter(v => v.lang.toLowerCase().startsWith(lang));
+    u.lang = LOCALE[lang];
+    u.voice = voices.find(v => /natural|google|premium|enhanced/i.test(v.name)) ||
+              voices.find(v => v.lang.replace('_', '-') === LOCALE[lang]) || voices[0] || null;
+    const timer = setTimeout(() => { speechSynthesis.cancel(); done(); }, 5000 + text.length * 120);
+    u.onend = u.onerror = () => { clearTimeout(timer); done(); };
+    speechSynthesis.speak(u);
+  });
+}
+
+function replay(text, lang) {
+  busy++;
+  if (rec && !$('#headset').checked) rec.stop();
+  refresh();
+  speechChain = speechChain.then(() => speak(text, lang)).finally(() => { busy--; pump(); });
+}
+
+/* ---------- Affichage ---------- */
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text) n.textContent = text;
+  return n;
+}
+function scrollDown() { log.scrollTop = log.scrollHeight; }
+
+function addTurn(lang) {
+  $('#empty').hidden = true;
+  const box = el('article', 'turn'), p = el('p', 'source'), tag = el('span', 'tag', lang.toUpperCase() + ' ');
+  const source = el('span');
+  source.lang = lang; tag.dataset.l = lang;
+  p.append(tag, source); box.append(p); log.append(box);
+  return { box, source };
+}
+
+function addLine(turn, lang) {
+  const row = el('div', 'out wait'), tag = el('span', 'tag', lang.toUpperCase()), p = el('p', '', '…');
+  tag.dataset.l = lang; p.lang = lang;
+  row.append(tag, p); turn.box.append(row); scrollDown();
+  return {
+    show(text, via) {
+      row.className = 'out';
+      p.textContent = text;
+      const v = el('span', 'via', via); v.lang = 'fr'; p.append(v);
+      const b = el('button', 'replay', '🔊');
+      b.setAttribute('aria-label', 'Réécouter en ' + NAME[lang]);
+      b.onclick = () => replay(text, lang);
+      row.append(b); scrollDown();
+    },
+    error(msg) { row.className = 'out fail'; p.lang = 'fr'; p.textContent = 'Traduction impossible : ' + msg + '.'; }
+  };
+}
+
+/* ---------- Commandes ---------- */
+
+document.querySelectorAll('.mic').forEach(b => b.onclick = () => {
+  const l = b.dataset.l;
+  hasError = false;
+  want = want === l ? null : l;
+  if (want) {
+    activeLangs().filter(t => t !== l).forEach(t => prepare(l, t));
+    // iOS n'autorise la voix qu'après une première lecture lancée par un clic.
+    if (window.speechSynthesis && !busy) speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+  }
+  if (rec) rec.stop(); // onend traduit ce qui a été dit puis relance dans la bonne langue
+  pump();
+});
+
+document.querySelectorAll('.lang').forEach(c => c.onchange = () => {
+  if (activeLangs().length < 2) { c.checked = true; setStatus('Gardez au moins deux langues.'); return; }
+  if (want && !activeLangs().includes(want)) { want = null; if (rec) rec.stop(); }
+  if (want) activeLangs().filter(t => t !== want).forEach(t => prepare(want, t));
+  refresh();
+});
+$('#voice').onchange = e => { if (!e.target.checked && window.speechSynthesis) speechSynthesis.cancel(); };
+$('#headset').onchange = () => { if (busy && rec && !$('#headset').checked) rec.stop(); pump(); };
+
+if (window.speechSynthesis) speechSynthesis.getVoices();
+refresh();
+if (!Recognition) setStatus('Ce navigateur ne reconnaît pas la voix. Ouvrez cette page dans Chrome, Edge ou Safari.', true);
+</script>
+</body>
+</html>
